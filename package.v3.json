@@ -36,6 +36,21 @@
       "v0.1.0": "修复候选页面重取后优先级丢失；对主程序版本与源码做兼容性校验。"
     }
   },
+  "QbPreselect": {
+    "name": "QB 添加前选集",
+    "description": "发送种子时一并提交选集优先级，并将新任务放入独立保存目录。",
+    "version": "0.1.0",
+    "author": "chensihui3833",
+    "level": 1,
+    "order": 48,
+    "icon": "",
+    "labels": "qBittorrent,选集,洗版",
+    "v2": false,
+    "v3": true,
+    "history": {
+      "v0.1.0": "通过原生接口添加前选集，核对目录及优先级后启动；独立目录支持确认后的追加选集。"
+    }
+  },
   "LocalLinkClean": {
     "name": "本地硬链接安全清理",
     "description": "监控本地媒体库替换并安全联动 QB 种子任务。",
