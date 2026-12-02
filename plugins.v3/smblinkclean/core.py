@@ -5,6 +5,15 @@ from pathlib import PurePosixPath
 VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".m4v", ".avi", ".ts", ".m2ts", ".mpg", ".mpeg", ".iso", ".wmv"})
 
 
+
+def is_video(path):
+    return PurePosixPath(path).suffix.casefold() in VIDEO_EXTENSIONS
+
+
+def is_video_or_temporary(path):
+    return is_video(path) or (path.casefold().endswith(".!qb") and is_video(path[:-4]))
+
+
 def normalize_root(value):
     """只接受 SMB 共享内部的非根绝对路径，不允许越界。"""
     if not isinstance(value, str) or not value.startswith("/") or "\\" in value or "\x00" in value:
@@ -65,7 +74,7 @@ def file_key(item):
 
 
 def calculate(previous, current):
-    """比较两个完整快照，返回当前仍可复核的候选，不执行删除。"""
+    """比较两个快照，收集需要等待洗版回执的文件变化。"""
     if (not previous or previous.get("scope") != current.get("scope")
             or previous.get("session") != current.get("session")):
         return []
@@ -76,10 +85,11 @@ def calculate(previous, current):
     live_library_keys = {file_key(item) for item in new_library.values()}
     old_sources_by_key = {}
     for path, item in old_sources.items():
-        old_sources_by_key.setdefault(file_key(item), []).append((path, item))
+        if not path.endswith(".!qb"):
+            old_sources_by_key.setdefault(file_key(item), []).append((path, item))
 
     pending = {}
-    for candidate in previous.get("candidates", []):
+    for candidate in previous.get("observed", []):
         source = candidate["source_key"]
         now = new_sources.get(source)
         if now == candidate["identity"] and file_key(now) not in live_library_keys:
@@ -88,6 +98,8 @@ def calculate(previous, current):
             }
 
     for library_path, old_item in old_library.items():
+        if library_path.endswith(".!qb"):
+            continue
         old_key = file_key(old_item)
         now = new_library.get(library_path)
         if now is not None and file_key(now) == old_key:
@@ -106,6 +118,7 @@ def calculate(previous, current):
                 "reason": "替换" if now is not None else "删除",
                 "identity": source_item,
                 "first_seen": current.get("epoch", 0),
+                "after_epoch": previous.get("epoch", 0),
                 "observations": 1,
             }
     return sorted(pending.values(), key=lambda item: (item["source"], item["library"]))

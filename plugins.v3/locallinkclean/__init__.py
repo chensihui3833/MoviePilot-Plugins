@@ -11,8 +11,17 @@ from pathlib import Path, PurePosixPath
 from app.runtime.log import logger
 from app.sdk.plugin.base import _PluginBase
 
-from .core import VIDEO_EXTENSIONS, calculate, file_key, parse_pairs
+from .core import calculate, file_key, is_video_or_temporary, parse_pairs
 from .qb_bridge import QBUnavailable, QBFleet, existing_qb
+from .replacement import (
+    MIN_OBSERVATION_SECONDS,
+    confirmed_replacements,
+    history_repository,
+    register_completion,
+    remember_completion,
+    replacement_present,
+    scan_minutes,
+)
 from .torrent_coordinator import CoordinationError, finalize_ready, run_candidate
 
 SESSION_ID = uuid.uuid4().hex
@@ -62,7 +71,7 @@ def scan_tree(root, max_files=MAX_FILES):
             if not stat.S_ISDIR(info.st_mode):
                 raise ValueError("目录在扫描时发生变化")
         for name in files:
-            if PurePosixPath(name).suffix.casefold() not in VIDEO_EXTENSIONS:
+            if not is_video_or_temporary(name):
                 continue
             path = os.path.join(current, name)
             info = os.lstat(path)
@@ -114,7 +123,7 @@ def delete_verified(path, expected, recheck):
 class LocalLinkClean(_PluginBase):
     plugin_name = "本地硬链接安全清理"
     plugin_desc = "监控本地媒体库替换，并安全联动 QB 暂停或删除种子。"
-    plugin_version = "0.1.1"
+    plugin_version = "0.1.2"
     plugin_author = "chensihui3833"
     plugin_config_prefix = "locallinkclean_"
     plugin_order = 56
@@ -124,6 +133,7 @@ class LocalLinkClean(_PluginBase):
         super().__init__()
         self._lock = threading.Lock()
         self._control_lock = threading.RLock()
+        self._receipts = {}
         self._generation = 0
         self._config = {}
         self._force_baseline = False
@@ -148,6 +158,7 @@ class LocalLinkClean(_PluginBase):
         with self._control_lock:
             self._generation += 1
             self._config = {}
+            self._receipts.clear()
             self._force_baseline = True
 
     def get_api(self):
@@ -156,12 +167,15 @@ class LocalLinkClean(_PluginBase):
     def get_service(self):
         if not self.get_state():
             return []
-        try:
-            minutes = max(10, min(int(self._config.get("interval") or 30), 1440))
-        except (TypeError, ValueError):
-            minutes = 30
+        minutes = scan_minutes(self._config.get("interval"))
         return [{"id": "local_link_clean", "name": "本地硬链接安全清理",
                  "trigger": "interval", "func": self.scan, "kwargs": {"minutes": minutes}}]
+
+    @register_completion
+    def transfer_completed(self, event):
+        with self._control_lock:
+            if self._config:
+                remember_completion(self._receipts, event, time.monotonic())
 
     def scan(self):
         if not self._lock.acquire(blocking=False):
@@ -185,7 +199,21 @@ class LocalLinkClean(_PluginBase):
                        "sources": sources, "library": library}
             if previous and previous.get("session") == SESSION_ID and current["epoch"] < previous.get("epoch", 0):
                 raise ValueError("系统时间回退")
-            current["candidates"] = calculate(previous, current)
+            observation_window = max(MIN_OBSERVATION_SECONDS, 180 * scan_minutes(self._config.get("interval")))
+            current["observed"] = [
+                item for item in calculate(previous, current)
+                if current["epoch"] - item["first_seen"] <= observation_window
+            ]
+            with self._control_lock:
+                self._receipts = {
+                    receipt: completed for receipt, completed in self._receipts.items()
+                    if current["epoch"] - completed <= observation_window
+                }
+                receipts = dict(self._receipts)
+            repository = history_repository() if current["observed"] and receipts else None
+            current["candidates"] = confirmed_replacements(
+                current["observed"], previous, current, receipts, repository, "local", pairs,
+            )
             current["time"] = datetime.now(timezone.utc).isoformat()
             if generation != self._generation:
                 return
@@ -197,7 +225,7 @@ class LocalLinkClean(_PluginBase):
                 bridges = {name: existing_qb(name) for name in names}
                 qb = bridges[names[0]] if len(names) == 1 else QBFleet(bridges)
                 journal_scope = hashlib.sha256((scope + "\0" + "\0".join(names)).encode()).hexdigest()
-                journal = self.get_data("qb_journal") or {"scope": journal_scope, "tasks": {}, "intents": {}}
+                journal = self.get_data("replacement_qb_journal") or {"scope": journal_scope, "tasks": {}, "intents": {}}
                 if journal.get("scope") != journal_scope:
                     if (any(not task.get("removed") for task in journal.get("tasks", {}).values())
                             or any(intent.get("state") == "pending" for intent in journal.get("intents", {}).values())):
@@ -208,11 +236,12 @@ class LocalLinkClean(_PluginBase):
                        for path, intent in journal.get("intents", {}).items()):
                     raise CoordinationError("存在未完成的清理记录")
                 def save_journal(value):
-                    self.save_data("qb_journal", value)
+                    self.save_data("replacement_qb_journal", value)
                 def source_absent(path):
                     if not any(path.startswith(root + "/") for root, _ in pairs):
                         raise CoordinationError("待核对源文件超出监控目录")
-                    return path.casefold() not in scan_tree(str(PurePosixPath(path).parent))
+                    listing = scan_tree(str(PurePosixPath(path).parent))
+                    return path.casefold() not in listing and path.casefold() + ".!qb" not in listing
                 with self._control_lock:
                     if generation != self._generation or not self._config.get("enabled") or not self._config.get("auto_delete"):
                         return
@@ -230,11 +259,16 @@ class LocalLinkClean(_PluginBase):
                     def recheck_library(qb_check):
                         if generation != self._generation or not self._config.get("enabled") or not self._config.get("auto_delete"):
                             return False
+                        if not qb_check():
+                            return False
                         fresh, old_dir = scan_all(1), scan_tree(parent)
+                        new_parent = str(PurePosixPath(candidate["replacement"]["src"]).parent)
+                        incoming = scan_tree(new_parent)
                         return (len(fresh) >= len(current["library"])
                                 and file_key(expected) not in {file_key(item) for item in fresh.values()}
                                 and file_key(expected) not in {file_key(item) for item in old_dir.values()}
-                                and qb_check() and generation == self._generation
+                                and replacement_present(candidate, incoming, fresh)
+                                and generation == self._generation
                                 and self._config.get("enabled") and self._config.get("auto_delete"))
                     with self._control_lock:
                         if generation != self._generation or not self._config.get("enabled") or not self._config.get("auto_delete"):
@@ -246,6 +280,9 @@ class LocalLinkClean(_PluginBase):
                     if result["cleaned"]:
                         removed += 1
                         current["sources"].pop(candidate["source_key"], None)
+                        current["observed"] = [
+                            item for item in current["observed"] if item["source_key"] != candidate["source_key"]
+                        ]
                         current["candidates"] = [x for x in current["candidates"] if x["source_key"] != candidate["source_key"]]
                     else:
                         skipped += 1
@@ -254,7 +291,8 @@ class LocalLinkClean(_PluginBase):
             self.save_data("snapshot", current)
             self._force_baseline = False
             self.save_data("status", {"ok": True, "time": current["time"], "baseline": not previous or previous.get("scope") != scope or previous.get("session") != SESSION_ID,
-                                      "candidate_count": len(current["candidates"]), "removed": removed, "removed_tasks": removed_tasks, "skipped": skipped})
+                                      "candidate_count": len(current["candidates"]),
+                                      "observed_count": len(current["observed"]), "removed": removed, "removed_tasks": removed_tasks, "skipped": skipped})
             logger.info("本地硬链接扫描完成：候选 %s，已清理 %s，已删种 %s，跳过 %s", len(current["candidates"]), removed, removed_tasks, skipped)
         except Exception as error:
             status = {"ok": False, "error": type(error).__name__, "removed": removed, "removed_tasks": removed_tasks}
@@ -273,7 +311,7 @@ class LocalLinkClean(_PluginBase):
         except Exception:
             options = []
         return ([{"component": "VRow", "content": [
-            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": "仅扫描本地目录。自动清理将暂停对应 QB 种子；合集仍有视频时保留任务和其他文件。"}]},
+            {"component": "VCol", "props": {"cols": 12}, "content": [{"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": "仅在核实同一媒体洗版入库后清理旧源；合集仍有视频时暂停 QB，并保留任务和其他文件。"}]},
             *[{"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": model, "label": label}}]} for model, label in (("enabled", "启用定期扫描"), ("auto_delete", "自动清理旧源文件"), ("run_once", "保存后扫描一次"))],
             {"component": "VCol", "props": {"cols": 12, "md": 8}, "content": [{"component": "VSelect", "props": {"model": "qb_names", "label": "联动 QB 下载器", "items": [{"title": name, "value": name} for name in options], "multiple": True, "chips": True}}]},
             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "interval", "label": "扫描间隔（分钟）", "type": "number"}}]},
@@ -292,6 +330,10 @@ class LocalLinkClean(_PluginBase):
         else:
             text = f"候选 {status.get('candidate_count', 0)}，清理 {status.get('removed', 0)}，删除种子 {status.get('removed_tasks', 0)}。"
         items = [{"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "text": text}]
-        for candidate in snap.get("candidates", [])[:50]:
+        unconfirmed = max(0, status.get("observed_count", 0) - status.get("candidate_count", 0))
+        if status.get("ok") and unconfirmed:
+            items.append({"component": "VAlert", "props": {"type": "info"},
+                          "text": f"有 {unconfirmed} 项文件变化尚无同一媒体的成功洗版回执，源文件与种子保留。"})
+        for candidate in [item for item in snap.get("candidates", []) if "replacement" in item][:50]:
             items.append({"component": "VAlert", "props": {"type": "warning"}, "text": f"{candidate['reason']}：{candidate['library']} → {candidate['source']}"})
         return items

@@ -6,6 +6,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_local_link_clean import TransferHistoryFixture, deliver
 from test_smb_link_clean import load_plugin, item
 
 
@@ -40,6 +41,14 @@ class IntegrationTests(unittest.TestCase):
         self.modules["app.modules.filemanager.storages.smb"] = fake_storage
         self.sources = {"/源/33.mkv": item(33, "/源/33.mkv"), "/源/34.mkv": item(34, "/源/34.mkv")}
         self.library = {"/库/33.mkv": item(33, "/库/33.mkv"), "/库/34.mkv": item(34, "/库/34.mkv")}
+        self.temp_sources = set()
+        self.modules["smbclient"].lstat = self.lstat
+        self.history = TransferHistoryFixture("smb")
+        self.history.save("/源/33.mkv", "/库/33.mkv", 33)
+        self.history.save("/源/34.mkv", "/库/34.mkv", 34)
+        repository = patch.object(self.plugin, "history_repository", return_value=self.history)
+        repository.start()
+        self.addCleanup(repository.stop)
         self.qb = FakeQB(["/源/33.mkv", "/源/34.mkv"])
         self.saved = {}
         self.instance = self.plugin.SmbLinkClean()
@@ -47,6 +56,18 @@ class IntegrationTests(unittest.TestCase):
                                  "auto_delete": True, "qb_name": "群晖 QB"}
         self.instance.get_data = lambda key: deepcopy(self.saved.get(key))
         self.instance.save_data = lambda key, value: self.saved.__setitem__(key, deepcopy(value))
+
+    def lstat(self, path):
+        if path in self.temp_sources:
+            return SimpleNamespace()
+        raise FileNotFoundError(path)
+
+    def organize(self, instance, episode, when):
+        source = f"/源/HDR-{episode}.mkv"
+        dest = f"/库/{episode}.mkv"
+        self.sources[source.casefold()] = item(episode + 100, source)
+        self.library[dest] = item(episode + 100, dest)
+        deliver(instance, self.history.save(source, dest, episode), when)
 
     def scan_tree(self, client, unc, logical, max_files=50000):
         if logical == "/源": return deepcopy(self.sources)
@@ -62,7 +83,7 @@ class IntegrationTests(unittest.TestCase):
                 patch.object(self.plugin, "delete_verified", self.delete_verified), \
                 patch.object(self.plugin, "existing_qb", lambda name: self.qb):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): self.instance.scan()
-            self.library["/库/33.mkv"] = item(133, "/库/33.mkv")
+            self.organize(self.instance, 33, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): self.instance.scan()
             self.assertNotIn("/源/33.mkv", self.sources)
@@ -70,7 +91,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(self.qb.paused)
             self.assertFalse(self.qb.removed)
             self.assertEqual(self.saved["status"]["removed"], 1)
-            self.library["/库/34.mkv"] = item(134, "/库/34.mkv")
+            self.organize(self.instance, 34, 1602)
             with patch.object(self.plugin.time, "monotonic", return_value=1602): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=2202): self.instance.scan()
             self.assertNotIn("/源/34.mkv", self.sources)
@@ -87,7 +108,7 @@ class IntegrationTests(unittest.TestCase):
                 patch.object(self.plugin, "delete_verified", slow_delete), \
                 patch.object(self.plugin, "existing_qb", lambda name: self.qb):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): self.instance.scan()
-            self.library["/库/33.mkv"] = item(133, "/库/33.mkv")
+            self.organize(self.instance, 33, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601):
                 scan = threading.Thread(target=self.instance.scan)
@@ -109,7 +130,7 @@ class IntegrationTests(unittest.TestCase):
                 patch.object(self.plugin, "delete_verified", self.delete_verified), \
                 patch.object(self.plugin, "existing_qb", lambda name: self.qb):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): self.instance.scan()
-            self.library["/库/33.mkv"] = item(133, "/库/33.mkv")
+            self.organize(self.instance, 33, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): self.instance.scan()
             self.assertNotIn("/源/33.mkv", self.sources)
@@ -121,7 +142,7 @@ class IntegrationTests(unittest.TestCase):
             restarted.get_data = lambda key: deepcopy(self.saved.get(key))
             restarted.save_data = lambda key, value: self.saved.__setitem__(key, deepcopy(value))
             with patch.object(self.plugin.time, "monotonic", return_value=1700): restarted.scan()
-            self.library["/库/34.mkv"] = item(134, "/库/34.mkv")
+            self.organize(restarted, 34, 1701)
             with patch.object(self.plugin.time, "monotonic", return_value=1701): restarted.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=2301): restarted.scan()
             self.assertNotIn("/源/34.mkv", self.sources)
@@ -136,7 +157,7 @@ class IntegrationTests(unittest.TestCase):
             scope = self.saved["snapshot"]["scope"]
             import hashlib
             journal_scope = hashlib.sha256((scope + "\0群晖 QB").encode()).hexdigest()
-            self.saved["qb_journal"] = {"scope": journal_scope,
+            self.saved["replacement_qb_journal"] = {"scope": journal_scope,
                 "tasks": {"a" * 40: {"files": ["/源/33.mkv"], "retired": [], "removed": False}},
                 "intents": {"/源/33.mkv": {"state": "pending"}}}
             self.instance._force_baseline = True
@@ -155,14 +176,14 @@ class IntegrationTests(unittest.TestCase):
                 patch.object(self.plugin, "delete_verified", self.delete_verified), \
                 patch.object(self.plugin, "existing_qb", lambda name: clients[name]):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): self.instance.scan()
-            self.library["/库/33.mkv"] = item(133, "/库/33.mkv")
+            self.organize(self.instance, 33, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): self.instance.scan()
             self.assertNotIn("/源/33.mkv", self.sources)
             self.assertIn("/源/34.mkv", self.sources)
             self.assertTrue(self.qb.paused and other.paused)
             self.assertFalse(self.qb.removed or other.removed)
-            self.library["/库/34.mkv"] = item(134, "/库/34.mkv")
+            self.organize(self.instance, 34, 1602)
             with patch.object(self.plugin.time, "monotonic", return_value=1602): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=2202): self.instance.scan()
             self.assertTrue(self.qb.removed and other.removed)
@@ -174,16 +195,45 @@ class IntegrationTests(unittest.TestCase):
                 patch.object(self.plugin, "delete_verified", self.delete_verified), \
                 patch.object(self.plugin, "existing_qb", lambda name: {"群晖 QB": self.qb, "本地 QB": other}[name]):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): self.instance.scan()
-            self.library["/库/33.mkv"] = item(133, "/库/33.mkv")
+            self.organize(self.instance, 33, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): self.instance.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): self.instance.scan()
-            before = deepcopy(self.saved["qb_journal"])
+            before = deepcopy(self.saved["replacement_qb_journal"])
             self.instance._config["qb_names"] = ["本地 QB", "群晖 QB"]
             with patch.object(self.plugin.time, "monotonic", return_value=1602): self.instance.scan()
             self.assertFalse(self.saved["status"]["ok"])
             self.assertEqual(self.saved["status"]["error"], "CoordinationError")
-            self.assertEqual(self.saved["qb_journal"], before)
+            self.assertEqual(self.saved["replacement_qb_journal"], before)
             self.assertIn("/源/34.mkv", self.sources)
+
+    def test_legacy_journal_cannot_remove_a_torrent_on_upgrade(self):
+        retired = "/源/33.mkv"
+        legacy = {"tasks": {"a" * 40: {"files": [retired], "retired": [retired], "removed": False}},
+                  "intents": {retired: {"state": "removed"}}}
+        self.saved["qb_journal"] = deepcopy(legacy)
+        self.sources.pop(retired)
+        self.qb.paused = True
+        with patch.dict(sys.modules, self.modules), patch.object(self.plugin, "scan_tree", self.scan_tree), \
+                patch.object(self.plugin, "existing_qb", return_value=self.qb):
+            self.instance.scan()
+        self.assertEqual(self.saved["qb_journal"], legacy)
+        self.assertEqual(self.saved["status"]["removed_tasks"], 0)
+        self.assertFalse(self.qb.removed)
+
+    def test_smb_temporary_file_counts_as_remaining_seed_content(self):
+        remaining = "/源/34.mkv"
+        with patch.dict(sys.modules, self.modules), patch.object(self.plugin, "scan_tree", self.scan_tree), \
+                patch.object(self.plugin, "delete_verified", self.delete_verified), \
+                patch.object(self.plugin, "existing_qb", return_value=self.qb):
+            with patch.object(self.plugin.time, "monotonic", return_value=1000): self.instance.scan()
+            self.sources.pop(remaining)
+            self.temp_sources.add(Storage()._normalize_path(remaining + ".!qB"))
+            self.organize(self.instance, 33, 1001)
+            with patch.object(self.plugin.time, "monotonic", return_value=1001): self.instance.scan()
+            with patch.object(self.plugin.time, "monotonic", return_value=1601): self.instance.scan()
+        self.assertNotIn("/源/33.mkv", self.sources)
+        self.assertTrue(self.qb.paused)
+        self.assertFalse(self.qb.removed)
 
     def test_explicitly_empty_selection_blocks_cleanup_even_with_legacy_name(self):
         self.instance._config["qb_names"] = []

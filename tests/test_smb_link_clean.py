@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_local_link_clean import TransferHistoryFixture, deliver
+
 ROOT = Path(__file__).parents[1]
 PLUGIN = ROOT / "plugins.v3/smblinkclean"
 
@@ -47,6 +49,10 @@ def snapshot(sources=None, library=None, scope="share", candidates=None):
 class SmbLinkCleanTests(unittest.TestCase):
     def setUp(self):
         self.plugin, self.core = load_plugin()
+        self.history = TransferHistoryFixture("smb")
+        history_patch = patch.object(self.plugin, "history_repository", return_value=self.history)
+        history_patch.start()
+        self.addCleanup(history_patch.stop)
         self.source = item(10)
         self.library = item(10, "/库/Video.MKV")
         self.before = snapshot({"/源/video.mkv": self.source}, {"/库/video.mkv": self.library})
@@ -75,7 +81,7 @@ class SmbLinkCleanTests(unittest.TestCase):
 
     def test_pending_is_retained_then_removed_if_source_changes_or_library_returns(self):
         now = snapshot({"/源/video.mkv": self.source}, {})
-        now["candidates"] = self.core.calculate(self.before, now)
+        now["observed"] = self.core.calculate(self.before, now)
         self.assertEqual(len(self.core.calculate(now, snapshot({"/源/video.mkv": self.source}, {}))), 1)
         self.assertEqual(self.core.calculate(now, snapshot({"/源/video.mkv": item(11)}, {})), [])
         self.assertEqual(self.core.calculate(now, snapshot({"/源/video.mkv": self.source}, {"/库/reappeared": item(10)})), [])
@@ -216,7 +222,8 @@ class SmbLinkCleanTests(unittest.TestCase):
             self.assertEqual(saved["snapshot"]["candidates"], [])
             client.library_ino = 20
             plugin.scan()
-            self.assertEqual(saved["snapshot"]["candidates"][0]["reason"], "替换")
+            self.assertEqual(saved["snapshot"]["observed"][0]["reason"], "替换")
+            self.assertEqual(saved["snapshot"]["candidates"], [])
             previous = saved["snapshot"]
             client.fail = True
             plugin.scan()
@@ -268,13 +275,17 @@ class SmbLinkCleanTests(unittest.TestCase):
         class Client(types.ModuleType):
             library_ino = 10
             def walk(self, root, **kwargs):
-                yield root, [], ["Video.MKV"]
+                yield root, [], self._names(root)
+            def _names(self, root):
+                if self.library_ino == 20 and root.endswith("\\源"):
+                    return ["Video.MKV", "better.Video.MKV"]
+                return ["Video.MKV"]
             def lstat(self, path):
                 if not path.endswith("Video.MKV"):
                     return SimpleNamespace(st_mode=stat.S_IFDIR)
-                ino = self.library_ino if "\\库\\" in path else 10
+                ino = self.library_ino if "\\库\\" in path or path.endswith("better.Video.MKV") else 10
                 return SimpleNamespace(st_mode=stat.S_IFREG, st_dev=1, st_ino=ino, st_size=100, st_mtime_ns=1000, st_ctime_ns=500)
-            def scandir(self, root): return fake_entries(["Video.MKV"])
+            def scandir(self, root): return fake_entries(self._names(root))
 
         client = Client("smbclient")
         fake_storage = types.ModuleType("app.modules.filemanager.storages.smb")
@@ -288,6 +299,9 @@ class SmbLinkCleanTests(unittest.TestCase):
         plugin.get_data = lambda key: saved.get(key)
         plugin.save_data = lambda key, value: saved.__setitem__(key, value)
 
+        self.history.save("/源/Video.MKV", "/库/Video.MKV")
+        newer = self.history.save("/源/better.Video.MKV", "/库/Video.MKV")
+
         def verified(path, expected, recheck):
             self.assertTrue(recheck())
             deleted.append((path, expected))
@@ -297,6 +311,7 @@ class SmbLinkCleanTests(unittest.TestCase):
             with patch.object(self.plugin.time, "monotonic", return_value=1000):
                 plugin.scan()
             client.library_ino = 20
+            deliver(plugin, newer, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001):
                 plugin.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1599):
@@ -329,7 +344,11 @@ class SmbLinkCleanTests(unittest.TestCase):
         state = {"replacement": False}
 
         def fake_scan(client, unc, logical, max_files=50000):
-            if logical == "/源": return {"/源/video.mkv": source}
+            if logical == "/源":
+                files = {"/源/video.mkv": source}
+                if state["replacement"]:
+                    files["/源/better.mkv"] = item(20, "/源/better.mkv")
+                return files
             if logical == "/库":
                 lib = item(20, lib_old["path"]) if state["replacement"] else lib_old
                 return {"/库/show/video.mkv": lib}
@@ -341,6 +360,9 @@ class SmbLinkCleanTests(unittest.TestCase):
         plugin.get_data = lambda key: saved.get(key)
         plugin.save_data = lambda key, value: saved.__setitem__(key, value)
 
+        self.history.save(source["path"], lib_old["path"])
+        newer = self.history.save("/源/better.mkv", lib_old["path"])
+
         def verified(path, expected, recheck):
             if recheck(): deleted.append(path)
             return bool(deleted)
@@ -348,6 +370,7 @@ class SmbLinkCleanTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.object(self.plugin, "scan_tree", fake_scan), patch.object(self.plugin, "delete_verified", verified), patch.multiple(self.plugin, existing_qb=lambda _: object(), finalize_ready=lambda *args: 0, run_candidate=cleanup_without_qb):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): plugin.scan()
             state["replacement"] = True
+            deliver(plugin, newer, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): plugin.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): plugin.scan()
         self.assertEqual(deleted, [])
@@ -364,7 +387,11 @@ class SmbLinkCleanTests(unittest.TestCase):
         a, b = item(10, "/源/A.mkv"), item(10, "/源/B.mkv")
         state = {"replacement": False}
         def fake_scan(client, unc, logical, max_files=50000):
-            if logical == "/源": return {"/源/a.mkv": a, "/源/b.mkv": b}
+            if logical == "/源":
+                files = {"/源/a.mkv": a, "/源/b.mkv": b}
+                if state["replacement"]:
+                    files["/源/better.mkv"] = item(20, "/源/better.mkv")
+                return files
             lib = item(20 if state["replacement"] else 10, "/库/Video.MKV")
             return {"/库/video.mkv": lib}
         saved, attempts = {}, []
@@ -372,6 +399,10 @@ class SmbLinkCleanTests(unittest.TestCase):
         plugin._config = {"source": "/源", "library": "/库", "enabled": True, "auto_delete": True, "qb_name": "群晖 QB"}
         plugin.get_data = lambda key: saved.get(key)
         plugin.save_data = lambda key, value: saved.__setitem__(key, value)
+        self.history.save(a["path"], "/库/Video.MKV")
+        self.history.save(b["path"], "/库/Video.MKV")
+        newer = self.history.save("/源/better.mkv", "/库/Video.MKV")
+
         def verified(path, expected, recheck):
             attempts.append(path)
             if len(attempts) == 2: raise OSError("connection lost")
@@ -379,6 +410,7 @@ class SmbLinkCleanTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.object(self.plugin, "scan_tree", fake_scan), patch.object(self.plugin, "delete_verified", verified), patch.multiple(self.plugin, existing_qb=lambda _: object(), finalize_ready=lambda *args: 0, run_candidate=cleanup_without_qb):
             with patch.object(self.plugin.time, "monotonic", return_value=1000): plugin.scan()
             state["replacement"] = True
+            deliver(plugin, newer, 1001)
             with patch.object(self.plugin.time, "monotonic", return_value=1001): plugin.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): plugin.scan()
         self.assertEqual(len(attempts), 2)
@@ -395,19 +427,18 @@ class SmbLinkCleanTests(unittest.TestCase):
         class Client(types.ModuleType):
             mode = "baseline"
             def walk(self, root, **kwargs):
-                if "\\库" not in root:
-                    yield root, [], ["Video.MKV"]
-                elif self.mode == "empty":
-                    yield root, [], []
-                else:
-                    yield root, [], ["Video.MKV"]
+                yield root, [], self._names(root)
+            def _names(self, root):
+                if "\\库" in root:
+                    return [] if self.mode == "empty" else ["Video.MKV"]
+                return ["Video.MKV"] if self.mode == "baseline" else ["Video.MKV", "better.Video.MKV"]
             def lstat(self, path):
                 if not path.endswith("Video.MKV"):
                     return SimpleNamespace(st_mode=stat.S_IFDIR)
-                ino = 20 if "\\库\\" in path and self.mode != "baseline" else 10
+                ino = 20 if ("\\库\\" in path and self.mode != "baseline") or path.endswith("better.Video.MKV") else 10
                 return SimpleNamespace(st_mode=stat.S_IFREG, st_dev=1, st_ino=ino, st_size=100, st_mtime_ns=1000, st_ctime_ns=500)
             def scandir(self, root):
-                return fake_entries([] if "\\库" in root and self.mode == "empty" else ["Video.MKV"])
+                return fake_entries(self._names(root))
 
         client = Client("smbclient")
         storage = types.ModuleType("app.modules.filemanager.storages.smb")
@@ -419,6 +450,9 @@ class SmbLinkCleanTests(unittest.TestCase):
         plugin._config = {"source": "/源", "library": "/库", "enabled": True, "auto_delete": True, "qb_name": "群晖 QB"}
         plugin.get_data = lambda key: saved.get(key)
         plugin.save_data = lambda key, value: saved.__setitem__(key, value)
+
+        self.history.save("/源/Video.MKV", "/库/Video.MKV")
+        newer = self.history.save("/源/better.Video.MKV", "/库/Video.MKV")
 
         def verified(path, expected, recheck):
             attempted.append(path)
@@ -432,9 +466,13 @@ class SmbLinkCleanTests(unittest.TestCase):
             with patch.object(self.plugin.time, "monotonic", return_value=1001): plugin.scan()
             with patch.object(self.plugin.time, "monotonic", return_value=1601): plugin.scan()
             self.assertEqual(attempted, [])
-            self.assertEqual(len(saved["snapshot"]["candidates"]), 1)
+            self.assertEqual(len(saved["snapshot"]["observed"]), 1)
+            self.assertEqual(saved["snapshot"]["candidates"], [])
             client.mode = "replacement"
+            deliver(plugin, newer, 1602)
             with patch.object(self.plugin.time, "monotonic", return_value=1602): plugin.scan()
+            self.assertEqual(attempted, [])
+            with patch.object(self.plugin.time, "monotonic", return_value=2202): plugin.scan()
             self.assertEqual(len(attempted), 1)
             self.assertEqual(saved["status"]["removed"], 0)
 
